@@ -1,0 +1,29 @@
+# Self-contained: no Dockerfile or image build. The stock Python image runs
+# app.py straight from the mounted project folder.
+# On OMV (compose plugin), replace "." with the absolute path of the folder
+# holding app.py and .env, e.g. /srv/dev-disk-by-uuid-XXXX/appdata/parental-control
+services:
+  adguard-toggle:
+    image: python:3.12-alpine
+    container_name: adguard-toggle
+    restart: unless-stopped
+    # Run as the OMV app user (uid 1001, group 100 "users"), not root.
+    # That user must be able to read app.py/.env and write data/ (see README.md).
+    user: "1001:100"
+    working_dir: /app
+    command: ["python", "-u", "app.py"]
+    ports:
+      - "9090:9090"
+    # app.py and .env are read from the host on every start, so edits only
+    # need `docker compose restart`. AdGuard and OpenWrt URLs and logins live
+    # in .env; .env values override the ones below.
+    # Profiles (data/profiles.json) and switch state (data/state.json) are
+    # written by the app, so data/ is mounted writable.
+    volumes:
+      - .:/app:ro
+      - ./data:/app/data
+      # The alpine image has no tzdata; the host's zone files make TZ work
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
+    environment:
+      TZ: America/Los_Angeles
+      WEB_PORT: 9090

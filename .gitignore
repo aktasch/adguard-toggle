@@ -1,0 +1,28 @@
+# Secrets: copy .env.example to .env
+.env
+*.env
+!.env.example
+
+# Runtime data: profiles (device IPs/MACs) and switch state
+data/
+
+# Personal deployment notes for Claude Code
+CLAUDE.local.md
+.claude/settings.local.json
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Backups and editor/OS files
+*.bak
+*_bck.py
+*.tmp
+*.swp
+.DS_Store
+.vscode/
+.idea/
+
+# Local tooling, not part of the app
+.github/modernize/
+docs/superpowers/

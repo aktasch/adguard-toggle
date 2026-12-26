@@ -87,6 +87,7 @@ last_apply = None
 recovering = False  # state.json was lost: adopt switch positions from AdGuard
 startup = True      # report a startup check after the first AdGuard sync
 history = deque(maxlen=30)
+applied = None  # profile ids whose block AdGuard has; None until the first sync
 
 
 def log(msg):
@@ -205,7 +206,8 @@ def validate_profile(body, pid):
             raise ValueError("times must be HH:MM")
         windows.append({"days": days, "start": w["start"], "end": w["end"]})
     return {"id": pid or slug(name), "name": name, "clients": clients, "sites": sites,
-            "schedule": {"enabled": bool(sched.get("enabled")), "windows": windows}}
+            "schedule": {"enabled": bool(sched.get("enabled")), "windows": windows},
+            "drop_connections": bool(body.get("drop_connections"))}
 
 
 # ---------- schedule ----------
@@ -543,12 +545,55 @@ def sync_list(filters, url):
     return len(ours) > 1
 
 
+def router_exec(cmd, args):
+    """Run a command on the OpenWrt router through ubus file.exec -> (code, stdout, stderr)."""
+    r = ubus("file", "exec", {"command": cmd, "params": args})
+    return r.get("code", 0), r.get("stdout", ""), r.get("stderr", "")
+
+
+def drop_connections(p, ids):
+    """Once AdGuard blocks the profile, delete its devices' connections from the
+    router's connection tracking, so apps have to reconnect (and look up DNS again)."""
+    singles = []
+    for c in ids:
+        net = ipaddress.ip_network(c, strict=False)
+        if net.num_addresses == 1:
+            singles.append(str(net.network_address))
+    if not singles or not p["sites"]:
+        return
+    try:
+        # AdGuard rebuilds its filters in the background: wait until the block is live,
+        # otherwise the apps reconnect before it is.
+        for _ in range(30):
+            r = agh(f"/filtering/check_host?name={urlparse.quote(p['sites'][0])}"
+                    f"&client={urlparse.quote(singles[0])}") or {}
+            if str(r.get("reason", "")).startswith("FilteredBlack"):
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError(f"AdGuard did not block {p['sites'][0]} for {singles[0]} within 30s")
+        total = 0
+        for ip in singles:
+            fam = ["-f", "ipv6"] if ":" in ip else []
+            code, out, err = router_exec("/usr/sbin/conntrack", fam + ["-D", "-s", ip])
+            m = re.search(r"(\d+) flow entries", err + out)
+            if code and not m:  # "0 flow entries" also exits 1
+                raise RuntimeError((err or out).strip() or f"conntrack exited with {code}")
+            total += int(m.group(1)) if m else 0
+        with lock:
+            event(True, f"{p['name']}: dropped {total} open connections of "
+                        f"{len(singles)} address{'es' if len(singles) > 1 else ''}")
+    except Exception as e:  # noqa: BLE001
+        with lock:
+            event(False, f"{p['name']}: could not drop connections: {type(e).__name__}: {e}")
+
+
 def reconcile():
     """Make AdGuard block exactly the rules of blocked profiles: in this app's
     filter list when FILTER_URL is set, otherwise in the user rules, out of the
     rules this app owns. User rules the app does not own are kept.
     Self-heals manual edits and, at startup, anything that drifted while stopped."""
-    global last_apply, recovering, startup
+    global last_apply, recovering, startup, applied
     try:
         st = agh("/filtering/status")
         current, filters = st.get("user_rules") or [], st.get("filters") or []
@@ -582,6 +627,13 @@ def reconcile():
             if rt["owned_rules"] != in_rules:
                 rt["owned_rules"] = in_rules
                 save_state()
+            now_blocked = {p["id"] for p in blocked}
+            # Newly blocked since the last sync (not at startup): drop their connections.
+            drops = [(p, resolve(p)[0]) for p in blocked if applied is not None
+                     and p["id"] not in applied and p.get("drop_connections") and OPENWRT_URL]
+            applied = now_blocked
+        for p, ids in drops:
+            threading.Thread(target=drop_connections, args=(p, ids), daemon=True).start()
         changed = changed or list_changed
         if changed or startup or not (last_apply and last_apply["ok"]):
             added = len(set(in_rules) - set(current))
@@ -823,6 +875,8 @@ PROFILES_PAGE = page("Profiles", """
 <label class="f">Blocked sites, one per line (subdomains included)</label><textarea id="f_sites"></textarea>
 <label class="f"><input type="checkbox" id="f_sched"> Block automatically during these time windows</label>
 <div id="f_wins"></div><button type="button" class="lnk" onclick="addWin()">+ Add time window</button>
+<label class="f"><input type="checkbox" id="f_drop"> Drop open connections when blocked</label>
+<div class="mut" id="f_drop_note">The router cuts the devices' current connections as soon as the block is live, so apps must reconnect. Otherwise running apps stop when their cached DNS answer expires (see AdGuard's maximum TTL setting).</div>
 <details id="f_rules" style="margin-top:10px"><summary class="mut">AdGuard rules</summary><div id="f_rtext"></div></details>
 <div id="ferr" class="err"></div>
 <div class="row sp" style="margin-top:12px"><button type="button" class="del" id="bdel" onclick="del()">Delete</button>
@@ -878,14 +932,15 @@ function addWin(w){w=w||{days:[0,1,2,3,4],start:'21:00',end:'07:00'};const d=doc
  <button type="button" class="lnk" onclick="this.closest('.win').remove()">remove</button></div>`;$('f_wins').appendChild(d)}
 function edit(id){cur=id?S.profiles.find(p=>p.id===id):null;const p=cur||{name:'',clients:[],sites:[],schedule:{enabled:false,windows:[]}};
  $('dtitle').textContent=cur?'Edit '+p.name:'Add profile';$('f_name').value=p.name;fillDevices(p.clients);
- $('f_sites').value=p.sites.join('\n');$('f_sched').checked=p.schedule.enabled;$('f_wins').innerHTML='';p.schedule.windows.forEach(addWin);
+ $('f_sites').value=p.sites.join('\n');$('f_sched').checked=p.schedule.enabled;
+ $('f_drop').checked=!!p.drop_connections;$('f_drop').disabled=!S.openwrt;if(!S.openwrt)$('f_drop_note').textContent='Needs OPENWRT_URL in .env.';$('f_wins').innerHTML='';p.schedule.windows.forEach(addWin);
  $('f_rules').hidden=!cur;$('f_rules').open=false;if(cur)$('f_rtext').innerHTML=(cur.blocked?'<div class="mut">active now (blocked)</div>':'<div class="mut">added when blocked</div>')+
   (cur.rules.map(r=>'<code>'+esc(r)+'</code>').join('<br>')||'<span class="err">no rules (no resolved devices)</span>');
  $('bdel').hidden=!cur;$('ferr').textContent='';dlg.showModal();loadNamed()}
 const lines=v=>v.split(/[\s,]+/).filter(Boolean);
 async function save(ev){ev.preventDefault();
  const body={name:$('f_name').value,clients:formClients(),sites:lines($('f_sites').value),
-  schedule:{enabled:$('f_sched').checked,windows:[...document.querySelectorAll('#f_wins .win')].map(w=>({
+  drop_connections:$('f_drop').checked,schedule:{enabled:$('f_sched').checked,windows:[...document.querySelectorAll('#f_wins .win')].map(w=>({
    days:[...w.querySelectorAll('input[type=checkbox]:checked')].map(c=>+c.value),start:w.querySelector('.s').value,end:w.querySelector('.e').value}))}};
  try{await call(cur?'PUT':'POST','api/profiles'+(cur?'/'+cur.id:''),body);dlg.close();load()}catch(e){$('ferr').textContent=e.message}}
 async function del(){if(!confirm('Delete '+cur.name+'? Its rules are removed from AdGuard.'))return;

@@ -6,6 +6,17 @@ devices, a list of blocked sites, a manual on/off switch and optional weekly tim
 windows ("block on school nights 21:00 to 07:00"). Everything is managed from a
 small web page on port 9090.
 
+## Demo
+
+![Demo of the web page: naming a device, setting up and blocking a profile, the History page and the AdGuard list](docs/demo.gif)
+
+In about a minute: load the devices from the router and give a laptop a friendly
+name, set up the *Kid 1* profile (two named devices, three sites, a school-night
+schedule, drop open connections), block it, check the History page, and open the
+filter list AdGuard downloads. Recorded with made-up demo data.
+
+## Features
+
 - **Per-device blocking** with AdGuard `$client` rules: one profile can be blocked
   while the rest of the network is not.
 - **Devices by IP, CIDR or MAC.** MACs are resolved to their current IPv4 and IPv6
@@ -18,6 +29,8 @@ small web page on port 9090.
   the profiles that use it. Names (and optional fixed IPs) set here are saved on
   the router as DHCP static leases, and the profile editor lets you pick named
   devices with a checkbox.
+- **Immediate effect:** optionally drops the devices' open connections on the
+  router when a profile gets blocked, so running apps are cut off right away.
 - **Safe across restarts:** blocks stay in AdGuard while the app is stopped, and
   schedule edges missed during downtime are caught up on start.
 
@@ -156,7 +169,8 @@ The container runs as **uid 1001, gid 100** (`user: "1001:100"` in
 
 - **Profiles:** each tile shows the switch, the devices by name (unnamed ones as
   a count; hover to see them), sites and schedule. **Edit** opens the profile:
-  tick named devices, add other IPs, CIDRs or MACs, sites and time windows. The
+  tick named devices, add other IPs, CIDRs or MACs, sites and time windows, and
+  choose whether to *drop open connections when blocked* (see below). The
   AdGuard rules of the profile are under *AdGuard rules* in the dialog.
 - **Devices:** click **Refresh from router** to load the list. Click a column
   header to sort. **Edit** on a row with a MAC sets the device's name and,
@@ -174,12 +188,92 @@ uci add dhcp host; uci set ...name=<name> ...mac=<MAC>   # + ip=<ip> dns=1 with 
 uci commit dhcp                                          # dnsmasq reloads
 ```
 
+## When a block takes effect
+
+Blocking works through DNS: AdGuard refuses to look up the blocked sites for the
+profile's devices. Devices that are already using a site have two ways around it
+for a while:
+
+1. **Open connections.** Apps such as YouTube or TikTok keep their connections
+   open for minutes to hours and need no new lookup while they do.
+2. **Cached DNS answers.** The phone, the browser and the apps reuse an answer
+   until its TTL (time to live) runs out. That can be hours, depending on the site.
+
+AdGuard itself is not the problem: it applies its filters before its own cache,
+so a blocked site is refused from the moment the new rules are loaded.
+
+The app gives you two ways to handle this.
+
+### Option 1: drop open connections (per profile)
+
+Tick **Drop open connections when blocked** in the profile. When the profile
+switches to blocked (by the switch or by its schedule), the app:
+
+1. waits until AdGuard really blocks the profile's first site for one of its
+   devices (AdGuard reloads its filters in the background, up to 30 seconds),
+2. deletes the connections of every device IP of the profile from the router's
+   connection tracking: `conntrack -D -s <ip>` (with `-f ipv6` for IPv6),
+3. writes the number of dropped connections to the History page.
+
+The apps notice the broken connections and reconnect. When they look the site up
+again, AdGuard blocks it. Other traffic of the device recovers on its own within
+a second or two. Nothing happens on unblock, and nothing on an app restart.
+
+Requirements and limits:
+
+- `OPENWRT_URL` must be set, and the login must be allowed to run commands
+  through ubus `file.exec` (`root` is).
+- The router needs the `conntrack` tool: install the `conntrack` package
+  (`apk add conntrack` on OpenWrt 25, `opkg install conntrack` before).
+- Only single addresses are dropped (an IP, or the IPs a MAC resolves to), not
+  CIDR ranges.
+- An app that reconnects to a cached address still gets through until that
+  answer expires. Option 2 bounds how long that can be.
+
+### Option 2: short DNS cache times (AdGuard setting, all devices)
+
+Without dropping connections, a running app stops working when its cached answer
+expires and it looks the site up again. Cap that time in AdGuard, under
+**Settings → DNS settings → DNS cache configuration**:
+
+| Setting | Recommended | Why |
+|---|---|---|
+| **Override maximum TTL** (`cache_ttl_max`) | `300` | AdGuard gives devices answers that expire within 5 minutes, so a block reaches running apps within about 5 minutes. `0` keeps the sites' own TTLs, which can be hours. |
+| **Override minimum TTL** (`cache_ttl_min`) | `0` | A minimum would make answers live longer. |
+| **Enable cache** | on | The TTL overrides are part of the cache settings. |
+
+Under **Settings → DNS settings → DNS server configuration**:
+
+| Setting | Recommended | Why |
+|---|---|---|
+| **Blocked response TTL** (`blocked_response_ttl`) | `10` (default) | How long devices remember a *blocked* answer, so an unblock works within seconds. Keep it low. |
+| **Blocking mode** | Default | Any mode works. Default answers with 0.0.0.0 / `::` for these rules. |
+
+The cost of a 5-minute TTL is a few more DNS lookups, which AdGuard answers from
+its own cache, so browsing does not get slower.
+
+Use both options together for the quickest and most reliable result: option 1
+cuts running apps off right away, option 2 makes sure nothing cached lasts more
+than a few minutes.
+
+### Devices that skip AdGuard
+
+A device that uses its own encrypted DNS (DNS-over-HTTPS in a browser, Private
+DNS on Android, iCloud Private Relay) never asks AdGuard. To prevent that:
+
+- add the custom rule `||use-application-dns.net^`, which tells Firefox to turn
+  its built-in DNS-over-HTTPS off,
+- block `mask.icloud.com` and `mask-h2.icloud.com` (iCloud Private Relay),
+- add a DoH/VPN bypass blocklist, such as *HaGeZi's DoH/VPN/TOR/Proxy Bypass*,
+  under Filters → DNS blocklists,
+- on Android, set Private DNS to *Off* or *Automatic* on the child's phone.
+
 ## API
 
 | Method and path | Body / result |
 |---|---|
 | `GET api/status` | profiles with switch state, resolved IPs and rules |
-| `POST api/profiles` | `{name, clients, sites, schedule: {enabled, windows: [{days: [0=Mon..6=Sun], start, end}]}}` |
+| `POST api/profiles` | `{name, clients, sites, drop_connections, schedule: {enabled, windows: [{days: [0=Mon..6=Sun], start, end}]}}` |
 | `PUT` / `DELETE api/profiles/<id>` | same body / – |
 | `POST api/profiles/<id>/block` | `{"blocked": true}` |
 | `GET api/devices`, `POST api/devices/refresh` | device list (refresh queries the router) |
@@ -213,6 +307,12 @@ After copying files as root, fix the owner again: `chown 1001:100 app.py .env`.
   and check that the device is online. The app looks MACs up through the router.
 - **AdGuard update failed with the filter list:** AdGuard must be able to open
   `FILTER_URL`. Try it from the router: `wget -qO- <FILTER_URL>`.
+- **History says "could not drop connections":** check that `conntrack` is
+  installed on the router (`which conntrack`) and that the OpenWrt login is
+  `root`. "AdGuard did not block … within 30s" means the profile's devices or
+  sites didn't produce a working rule: check the profile's *AdGuard rules*.
+- **A blocked app keeps working for a while:** see
+  [When a block takes effect](#when-a-block-takes-effect).
 - Blocks stay in place while the app is stopped. To lift them, turn the profile
   off in the page, or remove its rules in AdGuard.
 

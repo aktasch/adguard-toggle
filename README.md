@@ -59,6 +59,7 @@ Single file ([app.py](app.py)), Python standard library only, runs on the stock
 | `app.py` | the whole app | read |
 | `.env` | AdGuard / OpenWrt URLs and passwords (copy from `.env.example`) | read |
 | `docker-compose.yml` | the deployment (stock `python:3.12-alpine`, no build) | – |
+| `tests/` | unit and API tests (`python3 -m unittest`), not needed to run the app | – |
 | `data/profiles.json` | profiles, written by the web page | read (replaced via rename) |
 | `data/state.json` | switch positions and the rules the app owns | read (replaced via rename) |
 | `data/` (folder) | created on first start | **read + write + execute** |
@@ -300,6 +301,18 @@ curl -X POST localhost:9090/api/profiles/kid-1/block -H 'Content-Type: applicati
 | profiles | web page (or edit `data/profiles.json`, then restart) |
 
 After copying files as root, fix the owner again: `chown 1001:100 app.py .env`.
+
+## Tests
+
+```bash
+python3 -m unittest
+```
+
+The tests use only the Python standard library and never touch a real router.
+They cover profile validation, schedules (windows past midnight, manual
+overrides, edges missed while stopped), rule ownership in AdGuard, the filter
+list, recovery after a lost `state.json`, dropping connections and router device
+names. One test runs the web API end to end against a fake AdGuard Home.
 
 ## Troubleshooting
 

@@ -25,7 +25,12 @@ curl localhost:9090/api/status
 curl -X POST localhost:9090/api/profiles/kid-1/block -H 'Content-Type: application/json' -d '{"blocked":true}'
 ```
 
-There are no tests, linter config or build step. To test without touching the router, point `AGH_URL`/`OPENWRT_URL` at a small mock server.
+```bash
+# Tests (standard library unittest, no router needed, under a second)
+python3 -m unittest
+```
+
+Tests live in `tests/` and must be imported via `tests/support.py` (it sets `ENV_FILE`/`DATA_DIR` before importing `app`, so a real `.env` is never read). `reset(self)` gives each test a fresh data folder and clean module state. `FakeAdGuard` stands in for `app.agh`. `test_http.py` runs the real `Handler` against an HTTP fake AdGuard that downloads `/filter.txt` like the real one. Run the tests after changing `app.py`. There is no linter config, build step or CI.
 
 ## Architecture
 

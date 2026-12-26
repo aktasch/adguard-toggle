@@ -6,6 +6,11 @@ devices, a list of blocked sites, a manual on/off switch and optional weekly tim
 windows ("block on school nights 21:00 to 07:00"). Everything is managed from a
 small web page on port 9090.
 
+> [!WARNING]
+> The web page has **no login**. Anyone who can open it can unblock profiles and
+> rename devices on your router. Keep it on your LAN and don't expose it to the
+> internet without putting authentication in front of it. See [Security](#security).
+
 ## Demo
 
 ![Demo of the web page: naming a device, setting up and blocking a profile, the History page and the AdGuard list](docs/demo.gif)
@@ -322,3 +327,7 @@ The web page has **no login**. Anyone who can open it can unblock profiles and
 rename devices on the router. Keep port 9090 on the LAN, and don't expose it (or
 a reverse proxy in front of it) to the internet without adding authentication.
 `/filter.txt` lists the blocked devices' IP addresses.
+
+## License
+
+[MIT](LICENSE)
